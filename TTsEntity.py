@@ -1,117 +1,150 @@
-import os
-import time
 import torch
-import numpy as np
 import soundfile as sf
 from qwen_tts import Qwen3TTSModel
 from pathlib import Path
-from typing import Optional
 import uuid
-
+import shutil
 
 MODEL_ID = "Qwen/Qwen3-TTS-12Hz-0.6B-Base"
 
-VOICES_DIR = Path("Voices")
-VOICES_DIR.mkdir(exist_ok = True)
+# ✅ fixa paths no diretório do arquivo (NUNCA no cwd)
+BASE_DIR = Path(__file__).resolve().parent
+VOICES_DIR = BASE_DIR / "Voices"
+OUTPUTS_DIR = BASE_DIR / "outputs"
+
+VOICES_DIR.mkdir(parents=True, exist_ok=True)
+OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
+
+# ✅ nomes centralizados pra nunca mais ter bug de hífen/underscore
+REF_AUDIO_NAME = "ref_clean.wav"
+REF_TEXT_NAME = "ref_text.txt"
+
 
 class VoiceCloner:
-    def __init__(self, model_id: str = MODEL_ID, device: str = "cuda:0" if torch.cuda.is_available() else "cpu"):
+    def __init__(self, model_id: str = MODEL_ID, device: str | None = None):
+        if device is None:
+            device = "cuda:0" if torch.cuda.is_available() else "cpu"
+
         print("Carregando o modelo Qwen3-TTS... (pode demorar na primeira vez)")
         self.model = Qwen3TTSModel.from_pretrained(
             model_id,
             device_map=device,
-            dtype=torch.bfloat16, #mais rapido e usa menos vram
-            attn_implementation="sdpa",  #ou flash_attention_2 se você tiver flash-attn instalado
+            dtype=torch.bfloat16,
+            attn_implementation="sdpa",
         )
         print("Modelo carregado!")
 
     def create_voice(self, audio_path: str | Path, ref_text: str, voice_name: str = "minha_voz") -> str:
         """
-        Cria uma voz clonada a partir de um audio de referencia + texto exato falado nele
-        Retorna o voice_id para usar depois]
+        Cria uma voz clonada a partir de um áudio de referência + texto exato falado nele.
+        Retorna o voice_id para usar depois.
         """
+        audio_path = Path(audio_path)
+
+        if not audio_path.exists():
+            raise FileNotFoundError(f"Áudio de referência não encontrado: {audio_path.resolve()}")
+
         voice_id = f"{voice_name}_{uuid.uuid4().hex[:8]}"
         vdir = VOICES_DIR / voice_id
-        vdir.mkdir(parents=True, exist_ok = True)
+        vdir.mkdir(parents=True, exist_ok=True)
 
-        clean_path = vdir / "ref-clean.wav"
-        text_path = vdir / "ref_text.txt"
+        clean_path = vdir / REF_AUDIO_NAME
+        text_path = vdir / REF_TEXT_NAME
 
+        # Copia o áudio (por enquanto sem preprocess)
+        shutil.copy(audio_path, clean_path)
 
-        # Aqui você precisaria dos preprocess (converte para WAV 16KHz mono)
-        # Por enquanto assumimos que o audio_path já está bom senão adicione sox depois
-        # Exemplo simples (sem sox por enquanto):
-
-        import shutil 
-        shutil.copy(audio_path, clean_path) # copia direto (melhorar depois)
-
+        # Salva texto
         text_path.write_text(ref_text.strip(), encoding="utf-8")
-        print(f'Voz criada! ID {voice_id}')
+
+        # ✅ valida que realmente existe (debug útil)
+        if not clean_path.exists() or not text_path.exists():
+            raise RuntimeError(
+                f"Falha ao criar voz. Esperado:\n- {clean_path}\n- {text_path}"
+            )
+
+        print(f"Voz criada! ID {voice_id}")
+        print(f"Arquivos salvos em: {vdir}")
         return voice_id
-    
+
     def generate_audio(
-            self,
-            voice_id: str,
-            text: str,
-            language: str = "Portuguese",
-            output_format: str = "wav",
-            max_new_tokens: int = 512,
+        self,
+        voice_id: str,
+        text: str,
+        language: str = "Portuguese",
+        output_format: str = "wav",
+        max_new_tokens: int = 512,
     ) -> Path:
         """
         Gera áudio com a voz clonada.
-        Retorna o caminho com o arquivo gerado
+        Retorna o caminho do arquivo gerado.
         """
-
         vdir = VOICES_DIR / voice_id
-        ref_audio = vdir /"ref_clean.wav"
-        ref_text_path = vdir / "ref_text.txt"
+        ref_audio = vdir / REF_AUDIO_NAME
+        ref_text_path = vdir / REF_TEXT_NAME
 
         if not ref_audio.exists() or not ref_text_path.exists():
-            raise ValueError(f"Voz {voice_id} não encontrada!")
-        
-        ref_text = ref_text_path.read_text(Encoding = "utf-8").strip()
+            # ✅ erro agora mostra exatamente onde ele procurou
+            raise ValueError(
+                f"Voz {voice_id} não encontrada!\n"
+                f"Procurando em:\n"
+                f"- {ref_audio} (exists={ref_audio.exists()})\n"
+                f"- {ref_text_path} (exists={ref_text_path.exists()})\n"
+                f"BASE_DIR={BASE_DIR}\n"
+                f"VOICES_DIR={VOICES_DIR}"
+            )
+
+        ref_text = ref_text_path.read_text(encoding="utf-8").strip()
 
         print(f"Gerando áudio com voz {voice_id}: '{text}'")
         wavs, sr = self.model.generate_voice_clone(
-            text = text,
-            language = language,
-            ref_audio=str(ref_audio),    #caminho do áudio de referencia
-            ref_text = ref_text,
-            do_sample = False,           #mais determinístico (menos ruído aleatório)
-            max_new_tokens = max_new_tokens,
-            non_streaming_mode = True    #gera tudo de uma vez
+            text=text,
+            language=language,
+            ref_audio=str(ref_audio),
+            ref_text=ref_text,
+            do_sample=False,
+            max_new_tokens=max_new_tokens,
+            non_streaming_mode=True
         )
 
-        #Converte o output (geralmente lista de torch.Tensor para numpy)
         audio_np = wavs[0].detach().cpu().float().numpy().squeeze()
 
-        out_id = uuid.uudi4().hex[:10]
-        out_path = Path("outputs") / f'{out_id}.{output_format}'
-        out_path.parent.mkdir(exist_ok=True)
+        out_id = uuid.uuid4().hex[:10]
+        output_format = output_format.lower().strip()
 
-        sf.write(str(out_path), audio_np, int(sr), subtype="FLOAT" if output_format == "wav" else None)
+        # Sempre gera WAV primeiro (compatível)
+        wav_path = OUTPUTS_DIR / f"{out_id}.wav"
+        sf.write(str(wav_path), audio_np, int(sr), subtype="PCM_16")
 
-
-        #se quiser MP3, adicione ffmpeg aqui (como no código original)
-        if output_format.lower() == "mp3":
+        if output_format == "mp3":
             import subprocess
-            mp3_path = out_path.with_suffix(".mp3")
-            subprocess.run(["ffmpeg", "-y", "-i", str(out_path), "-codec:a", "libmp3lame", "-qscale:a", "2", str(mp3_path)], check=True)
-            out_path.unlink() #apaga o wav temporário
+            mp3_path = OUTPUTS_DIR / f"{out_id}.mp3"
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(wav_path), "-codec:a", "libmp3lame", "-qscale:a", "2", str(mp3_path)],
+                check=True
+            )
+            wav_path.unlink(missing_ok=True)
             out_path = mp3_path
+        else:
+            out_path = wav_path
 
-            print(f"Audio gerado em: {out_path}")
-            return out_path
-        
+        print(f"Audio gerado em: {out_path}")
+        return out_path
 
 
-#Exemplo de uso 
 if __name__ == "__main__":
-    cloner = VoiceCloner()  # Carrega o modelo uma vez
+    cloner = VoiceCloner()
 
-    # 1. Crie uma voz (substitua pelo seu áudio real e texto exato!)
-    # voice_id = cloner.create_voice("seu_audio_referencia.wav", "Texto exato que foi falado no áudio.")
+    voice_id = cloner.create_voice(
+        "ref.wav",
+        "semana que vem, eu vou com a marisa numa jamanta, com a janja numa jamanta dessa..."
+    )
 
-    # 2. Gere áudio com ela
-    # audio_file = cloner.generate_audio(voice_id, "Olá, isso é um teste da voz clonada em português!", language="Portuguese")
-    # print("Pronto! Arquivo:", audio_file)
+    audio_file = cloner.generate_audio(
+        voice_id,
+        "Olá, isso é um teste da voz clonada em português!",
+        language="Portuguese",
+        output_format="wav"
+    )
+
+    print("Pronto! Arquivo:", audio_file)
