@@ -1,5 +1,12 @@
 import torch
-import soundfile as sf
+# soundfile (pysoundfile) é ótimo, mas no mac às vezes exige libsndfile.
+# Vamos deixar como opcional e ter fallback sem depender dele.
+try:
+    import soundfile as sf  # type: ignore
+except Exception:
+    sf = None  # fallback será usado
+
+import numpy as np
 from qwen_tts import Qwen3TTSModel
 from pathlib import Path
 import uuid
@@ -114,7 +121,28 @@ class VoiceCloner:
 
         # Sempre gera WAV primeiro (compatível)
         wav_path = OUTPUTS_DIR / f"{out_id}.wav"
-        sf.write(str(wav_path), audio_np, int(sr), subtype="PCM_16")
+
+        # Preferir soundfile quando disponível (melhor suporte a formatos/subtypes)
+        if sf is not None:
+            sf.write(str(wav_path), audio_np, int(sr), subtype="PCM_16")
+        else:
+            # Fallback: escrever WAV PCM16 via scipy (sem precisar de libsndfile)
+            try:
+                from scipy.io import wavfile
+            except Exception as e:
+                raise RuntimeError(
+                    "Dependência para salvar WAV não encontrada. Instale UMA das opções:\n"
+                    "- pip install soundfile  (e no mac: brew install libsndfile)\n"
+                    "OU\n"
+                    "- pip install scipy\n"
+                    f"Erro original: {e}"
+                )
+
+            # Converte float [-1,1] -> int16
+            audio_f = np.asarray(audio_np, dtype=np.float32)
+            audio_f = np.clip(audio_f, -1.0, 1.0)
+            audio_i16 = (audio_f * 32767.0).astype(np.int16)
+            wavfile.write(str(wav_path), int(sr), audio_i16)
 
         if output_format == "mp3":
             import subprocess
